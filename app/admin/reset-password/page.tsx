@@ -1,77 +1,35 @@
 "use client";
 
 import {
-  ClipboardEvent,
   FormEvent,
-  KeyboardEvent,
-  useMemo,
+  useEffect,
   useRef,
   useState,
 } from "react";
 
 import Link from "next/link";
-import {
-  useRouter,
-  useSearchParams,
-} from "next/navigation";
+import { useRouter } from "next/navigation";
 
-import { createClient } from "@/app/lib/supabase/client";
-
-const CODE_LENGTH = 6;
+type BrowserSupabaseClient = ReturnType<
+  typeof import("@/app/lib/supabase/client").createClient
+>;
 
 export default function ResetPasswordPage() {
-  const supabase =
-    useMemo(
-      () => createClient(),
-      []
-    );
+  // Do not initialize the browser auth client during server prerendering.
+  const supabaseRef = useRef<BrowserSupabaseClient | null>(null);
 
   const router =
     useRouter();
 
-  const searchParams =
-    useSearchParams();
-
-  const inputRefs =
-    useRef<
-      Array<HTMLInputElement | null>
-    >([]);
-
-  const initialEmail =
-    (
-      searchParams.get(
-        "email"
-      ) ||
-      ""
-    )
-      .trim()
-      .toLowerCase();
-
   const [
-    email,
-    setEmail,
+    checkingSession,
+    setCheckingSession,
   ] =
-    useState(
-      initialEmail
-    );
+    useState(true);
 
   const [
-    digits,
-    setDigits,
-  ] =
-    useState<string[]>(
-      Array(CODE_LENGTH).fill("")
-    );
-
-  const [
-    verified,
-    setVerified,
-  ] =
-    useState(false);
-
-  const [
-    verifying,
-    setVerifying,
+    authorized,
+    setAuthorized,
   ] =
     useState(false);
 
@@ -105,258 +63,161 @@ export default function ResetPasswordPage() {
   ] =
     useState("");
 
-  const token =
-    digits.join("");
+  /*
+    When this page loads, the user
+    should already have a valid
+    Supabase recovery session because
+    the Forgot Password page verified
+    the 6-digit recovery code first.
+  */
+  useEffect(
+    () => {
+      let active = true;
 
-  function focusBox(
-    index: number
-  ) {
-    inputRefs.current[
-      index
-    ]?.focus();
-  }
+      async function checkRecoverySession() {
+        setCheckingSession(true);
+        setErrorMessage("");
+        setMessage("");
 
-  function updateDigit(
-    index: number,
-    value: string
-  ) {
-    const number =
-      value
-        .replace(
-          /\D/g,
-          ""
-        )
-        .slice(-1);
+        try {
+          // Import and initialize only after the component mounts in the browser.
+          const { createClient } = await import("@/app/lib/supabase/client");
+          if (!active) {
+            return;
+          }
 
-    const next =
-      [...digits];
+          const supabase = supabaseRef.current ?? createClient();
+          supabaseRef.current = supabase;
 
-    next[index] =
-      number;
+          const {
+            data:
+              {
+                user,
+              },
+            error,
+          } =
+            await supabase.auth
+              .getUser();
 
-    setDigits(
-      next
-    );
+          if (!active) {
+            return;
+          }
 
-    setErrorMessage("");
-    setMessage("");
+          if (
+            error ||
+            !user
+          ) {
+            console.error(
+              "Recovery session check error:",
+              error
+            );
 
-    if (
-      number &&
-      index <
-        CODE_LENGTH - 1
-    ) {
-      focusBox(
-        index + 1
-      );
-    }
-  }
+            setAuthorized(false);
 
-  function handleKeyDown(
-    index: number,
-    event:
-      KeyboardEvent<HTMLInputElement>
-  ) {
-    if (
-      event.key ===
-        "Backspace" &&
-      !digits[index] &&
-      index > 0
-    ) {
-      focusBox(
-        index - 1
-      );
-    }
+            setErrorMessage(
+              "Your password recovery session is missing or has expired. Please request a new reset code."
+            );
 
-    if (
-      event.key ===
-        "ArrowLeft" &&
-      index > 0
-    ) {
-      event.preventDefault();
-      focusBox(
-        index - 1
-      );
-    }
+            setCheckingSession(false);
 
-    if (
-      event.key ===
-        "ArrowRight" &&
-      index <
-        CODE_LENGTH - 1
-    ) {
-      event.preventDefault();
-      focusBox(
-        index + 1
-      );
-    }
-  }
+            return;
+          }
 
-  function handlePaste(
-    event:
-      ClipboardEvent<HTMLInputElement>
-  ) {
-    event.preventDefault();
+          /*
+            ADMIN-ONLY SAFETY CHECK
 
-    const pasted =
-      event.clipboardData
-        .getData("text")
-        .replace(
-          /\D/g,
-          ""
-        )
-        .slice(
-          0,
-          CODE_LENGTH
-        );
+            Make sure the authenticated
+            Supabase user is also listed
+            in HBE's admin_users table.
+          */
+          const {
+            data:
+              adminUser,
+            error:
+              adminError,
+          } =
+            await supabase
+              .from(
+                "admin_users"
+              )
+              .select(
+                "id, role"
+              )
+              .eq(
+                "id",
+                user.id
+              )
+              .maybeSingle();
 
-    if (!pasted) {
-      return;
-    }
+          if (!active) {
+            return;
+          }
 
-    const next =
-      Array(
-        CODE_LENGTH
-      ).fill("");
+          if (
+            adminError ||
+            !adminUser
+          ) {
+            console.error(
+              "HBE admin authorization error:",
+              adminError
+            );
 
-    pasted
-      .split("")
-      .forEach(
-        (
-          value,
-          index
-        ) => {
-          next[index] =
-            value;
+            await supabase.auth
+              .signOut();
+
+            setAuthorized(false);
+
+            setErrorMessage(
+              "This account is not authorized for HBE administration."
+            );
+
+            setCheckingSession(false);
+
+            return;
+          }
+
+          setAuthorized(true);
+
+          setMessage(
+            "Identity verified. You can now create your new HBE administrator password."
+          );
+
+        } catch (error) {
+          console.error(
+            "Recovery session verification failed:",
+            error
+          );
+
+          if (!active) {
+            return;
+          }
+
+          setAuthorized(false);
+
+          setErrorMessage(
+            "We could not verify your password recovery session. Please request a new reset code."
+          );
+
+        } finally {
+          if (active) {
+            setCheckingSession(false);
+          }
         }
-      );
+      }
 
-    setDigits(
-      next
-    );
+      checkRecoverySession();
 
-    const focusIndex =
-      Math.min(
-        pasted.length,
-        CODE_LENGTH
-      ) - 1;
+      return () => {
+        active = false;
+      };
+    },
+    []
+  );
 
-    focusBox(
-      Math.max(
-        focusIndex,
-        0
-      )
-    );
-  }
-
-  async function verifyCode(
-    event:
-      FormEvent<HTMLFormElement>
-  ) {
-    event.preventDefault();
-
-    const cleanEmail =
-      email
-        .trim()
-        .toLowerCase();
-
-    if (!cleanEmail) {
-      setErrorMessage(
-        "Enter the administrator email address that received the code."
-      );
-      return;
-    }
-
-    if (
-      token.length !==
-      CODE_LENGTH
-    ) {
-      setErrorMessage(
-        "Enter all 6 digits of the reset code."
-      );
-      return;
-    }
-
-    setVerifying(true);
-    setErrorMessage("");
-    setMessage("");
-
-    const {
-      data,
-      error,
-    } =
-      await supabase.auth
-        .verifyOtp({
-          email:
-            cleanEmail,
-          token,
-          type:
-            "recovery",
-        });
-
-    if (
-      error ||
-      !data.user
-    ) {
-      console.error(
-        "Recovery code verification error:",
-        error
-      );
-
-      setErrorMessage(
-        "That reset code is invalid or has expired. Request a new code and try again."
-      );
-
-      setVerifying(false);
-      return;
-    }
-
-    /*
-      ADMIN-ONLY SAFETY CHECK
-    */
-    const {
-      data:
-        adminUser,
-      error:
-        adminError,
-    } =
-      await supabase
-        .from(
-          "admin_users"
-        )
-        .select(
-          "id, role"
-        )
-        .eq(
-          "id",
-          data.user.id
-        )
-        .maybeSingle();
-
-    if (
-      adminError ||
-      !adminUser
-    ) {
-      await supabase.auth
-        .signOut();
-
-      setErrorMessage(
-        "This account is not authorized for HBE administration."
-      );
-
-      setVerifying(false);
-      return;
-    }
-
-    setVerified(true);
-
-    setMessage(
-      "Code verified. You can now create your new HBE admin password."
-    );
-
-    setVerifying(false);
-  }
-
+  /*
+    Save the administrator's
+    new password.
+  */
   async function updatePassword(
     event:
       FormEvent<HTMLFormElement>
@@ -366,76 +227,105 @@ export default function ResetPasswordPage() {
     setErrorMessage("");
     setMessage("");
 
+    const supabase = supabaseRef.current;
+
+    if (!authorized || !supabase) {
+      setErrorMessage(
+        "Your password recovery session is not authorized."
+      );
+
+      return;
+    }
+
     if (
       newPassword.length <
-      8
+        8
     ) {
       setErrorMessage(
         "Your new password must be at least 8 characters."
       );
+
       return;
     }
 
     if (
       newPassword !==
-      confirmPassword
+        confirmPassword
     ) {
       setErrorMessage(
         "The two passwords do not match."
       );
+
       return;
     }
 
     setSaving(true);
 
-    const {
-      error,
-    } =
-      await supabase.auth
-        .updateUser({
-          password:
-            newPassword,
-        });
+    try {
+      const {
+        error,
+      } =
+        await supabase.auth
+          .updateUser({
+            password:
+              newPassword,
+          });
 
-    if (error) {
+      if (error) {
+        console.error(
+          "Password update error:",
+          error
+        );
+
+        setErrorMessage(
+          error.message ||
+            "We could not update your password."
+        );
+
+        return;
+      }
+
+      /*
+        Clear the recovery session
+        so the administrator signs in
+        normally afterward.
+      */
+      await supabase.auth
+        .signOut();
+
+      sessionStorage.removeItem(
+        "hbe_reset_email"
+      );
+
+      setMessage(
+        "Password changed successfully. Returning to HBE Admin Login..."
+      );
+
+      setNewPassword("");
+      setConfirmPassword("");
+
+      setTimeout(
+        () => {
+          router.replace(
+            "/admin/login"
+          );
+        },
+        1400
+      );
+
+    } catch (error) {
       console.error(
-        "Password update error:",
+        "Password update request failed:",
         error
       );
 
       setErrorMessage(
-        error.message
+        "We could not update your password. Please try again."
       );
 
+    } finally {
       setSaving(false);
-      return;
     }
-
-    /*
-      Clear the recovery session so the
-      admin signs in normally afterward.
-    */
-    await supabase.auth
-      .signOut();
-
-    sessionStorage.removeItem(
-      "hbe_reset_email"
-    );
-
-    setMessage(
-      "Password changed successfully. Returning to HBE Admin Login..."
-    );
-
-    setSaving(false);
-
-    setTimeout(
-      () => {
-        router.replace(
-          "/admin/login"
-        );
-      },
-      1200
-    );
   }
 
   return (
@@ -466,269 +356,203 @@ export default function ResetPasswordPage() {
 
         <div className="px-8 py-10 sm:px-10">
 
-          {!verified ? (
-            <>
+          {/* CHECKING RECOVERY SESSION */}
+          {checkingSession && (
 
-              <p className="text-xs font-black uppercase tracking-[0.22em] text-[#941f25]">
-                Security Check
-              </p>
+            <div className="py-8 text-center">
 
-              <h2 className="mt-3 text-3xl font-black uppercase">
-                Enter Your Code
-              </h2>
+              <div className="relative mx-auto flex h-28 w-28 items-center justify-center">
 
-              <div className="mt-4 h-1 w-16 bg-[#c6a24a]" />
+                <div className="absolute inset-0 animate-spin rounded-full border-4 border-[#e7e0d6] border-r-[#c6a24a] border-t-[#941f25]" />
 
-              <p className="mt-5 leading-7 text-[#625d56]">
-                Enter the 6-digit code sent to your administrator email.
-              </p>
-
-              <form
-                onSubmit={
-                  verifyCode
-                }
-                className="mt-8"
-              >
-
-                <label
-                  htmlFor="recovery_email"
-                  className="block text-xs font-black uppercase tracking-[0.12em] text-[#625d56]"
-                >
-                  Administrator Email
-                </label>
-
-                <input
-                  id="recovery_email"
-                  type="email"
-                  required
-                  value={email}
-                  onChange={(
-                    event
-                  ) =>
-                    setEmail(
-                      event.target.value
-                    )
-                  }
-                  className="mt-2 w-full border border-[#d8d2ca] bg-white px-4 py-4 outline-none transition focus:border-[#941f25]"
-                />
-
-                {/* FUN / INTERACTIVE 6-DIGIT CODE UI */}
-                <div className="mt-8">
-
-                  <p className="text-xs font-black uppercase tracking-[0.12em] text-[#625d56]">
-                    6-Digit Reset Code
-                  </p>
-
-                  <div className="mt-3 grid grid-cols-6 gap-2 sm:gap-3">
-
-                    {digits.map(
-                      (
-                        digit,
-                        index
-                      ) => (
-
-                        <input
-                          key={index}
-                          ref={(
-                            element
-                          ) => {
-                            inputRefs.current[
-                              index
-                            ] =
-                              element;
-                          }}
-                          type="text"
-                          inputMode="numeric"
-                          autoComplete={
-                            index === 0
-                              ? "one-time-code"
-                              : "off"
-                          }
-                          maxLength={1}
-                          value={digit}
-                          onChange={(
-                            event
-                          ) =>
-                            updateDigit(
-                              index,
-                              event.target.value
-                            )
-                          }
-                          onKeyDown={(
-                            event
-                          ) =>
-                            handleKeyDown(
-                              index,
-                              event
-                            )
-                          }
-                          onPaste={
-                            handlePaste
-                          }
-                          aria-label={`Reset code digit ${
-                            index + 1
-                          }`}
-                          className={`aspect-square w-full border-2 text-center text-2xl font-black outline-none transition-all duration-200 sm:text-3xl ${
-                            digit
-                              ? "scale-[1.04] border-[#c6a24a] bg-[#fffaf0] text-[#941f25] shadow-[0_5px_16px_rgba(198,162,74,0.20)]"
-                              : "border-[#d8d2ca] bg-white text-[#171717] focus:-translate-y-1 focus:border-[#941f25] focus:shadow-[0_7px_18px_rgba(148,31,37,0.14)]"
-                          }`}
-                        />
-
-                      )
-                    )}
-
-                  </div>
-
-                  <div className="mt-4 flex items-center gap-3">
-
-                    <div
-                      className={`h-2 flex-1 overflow-hidden rounded-full bg-[#eee9e2]`}
-                    >
-                      <div
-                        className="h-full bg-[#c6a24a] transition-all duration-300"
-                        style={{
-                          width:
-                            `${(
-                              token.length /
-                              CODE_LENGTH
-                            ) *
-                              100}%`,
-                        }}
-                      />
-                    </div>
-
-                    <span className="text-xs font-black text-[#817a73]">
-                      {token.length}/6
-                    </span>
-
-                  </div>
-
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={
-                    verifying ||
-                    token.length !==
-                      CODE_LENGTH
-                  }
-                  className="mt-8 flex min-h-[58px] w-full items-center justify-center bg-[#941f25] px-6 py-4 text-sm font-black uppercase tracking-[0.12em] text-white transition hover:bg-[#74181d] disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {verifying
-                    ? "Verifying Code..."
-                    : "Verify Reset Code"}
-                </button>
-
-              </form>
-
-            </>
-          ) : (
-            <>
-
-              {/* SMALL CELEBRATION / SUCCESS ANIMATION */}
-              <div className="flex justify-center">
-
-                <div className="relative flex h-24 w-24 items-center justify-center">
-
-                  <div className="absolute inset-0 animate-ping rounded-full border-2 border-[#c6a24a]/30" />
-
-                  <div className="absolute inset-2 rounded-full border-4 border-[#c6a24a]" />
-
-                  <div className="flex h-16 w-16 items-center justify-center rounded-full bg-[#941f25] text-3xl font-black text-white shadow-lg">
-                    ✓
-                  </div>
-
+                <div className="hbe-glove text-5xl">
+                  🥊
                 </div>
 
               </div>
 
-              <p className="mt-6 text-center text-xs font-black uppercase tracking-[0.22em] text-[#941f25]">
-                Identity Verified
+              <p className="mt-6 text-xs font-black uppercase tracking-[0.22em] text-[#941f25]">
+                HBE Security
               </p>
 
-              <h2 className="mt-3 text-center text-3xl font-black uppercase">
-                Create New Password
+              <h2 className="mt-3 text-3xl font-black uppercase">
+                Verifying Recovery Session
               </h2>
 
-              <p className="mx-auto mt-4 max-w-md text-center leading-7 text-[#625d56]">
-                Your verification code was accepted. Choose a new password for your HBE administrator account.
+              <p className="mx-auto mt-4 max-w-md leading-7 text-[#625d56]">
+                Please wait while HBE confirms your secure password recovery session.
               </p>
 
-              <form
-                onSubmit={
-                  updatePassword
-                }
-                className="mt-8"
-              >
+              <div className="mt-5 flex justify-center gap-2">
 
-                <label
-                  htmlFor="new_password"
-                  className="block text-xs font-black uppercase tracking-[0.12em] text-[#625d56]"
-                >
-                  New Password
-                </label>
+                <span className="hbe-dot h-2 w-2 rounded-full bg-[#941f25]" />
 
-                <input
-                  id="new_password"
-                  type="password"
-                  autoComplete="new-password"
-                  required
-                  minLength={8}
-                  value={
-                    newPassword
-                  }
-                  onChange={(
-                    event
-                  ) =>
-                    setNewPassword(
-                      event.target.value
-                    )
-                  }
-                  className="mt-2 w-full border border-[#d8d2ca] bg-white px-4 py-4 text-lg outline-none transition focus:border-[#941f25]"
-                />
+                <span className="hbe-dot h-2 w-2 rounded-full bg-[#c6a24a]" />
 
-                <label
-                  htmlFor="confirm_password"
-                  className="mt-6 block text-xs font-black uppercase tracking-[0.12em] text-[#625d56]"
-                >
-                  Confirm New Password
-                </label>
+                <span className="hbe-dot h-2 w-2 rounded-full bg-[#941f25]" />
 
-                <input
-                  id="confirm_password"
-                  type="password"
-                  autoComplete="new-password"
-                  required
-                  minLength={8}
-                  value={
-                    confirmPassword
-                  }
-                  onChange={(
-                    event
-                  ) =>
-                    setConfirmPassword(
-                      event.target.value
-                    )
-                  }
-                  className="mt-2 w-full border border-[#d8d2ca] bg-white px-4 py-4 text-lg outline-none transition focus:border-[#941f25]"
-                />
+              </div>
 
-                <button
-                  type="submit"
-                  disabled={saving}
-                  className="mt-8 flex min-h-[58px] w-full items-center justify-center bg-[#941f25] px-6 py-4 text-sm font-black uppercase tracking-[0.12em] text-white transition hover:bg-[#74181d] disabled:cursor-not-allowed disabled:opacity-60"
-                >
-                  {saving
-                    ? "Saving Password..."
-                    : "Save New Password"}
-                </button>
+            </div>
 
-              </form>
-
-            </>
           )}
 
+          {/* AUTHORIZED RESET FORM */}
+          {!checkingSession &&
+            authorized && (
+              <>
+
+                {/* SUCCESS / IDENTITY VERIFIED */}
+                <div className="flex justify-center">
+
+                  <div className="relative flex h-24 w-24 items-center justify-center">
+
+                    <div className="absolute inset-0 animate-ping rounded-full border-2 border-[#c6a24a]/30" />
+
+                    <div className="absolute inset-2 rounded-full border-4 border-[#c6a24a]" />
+
+                    <div className="flex h-16 w-16 items-center justify-center rounded-full bg-[#941f25] text-3xl font-black text-white shadow-lg">
+                      ✓
+                    </div>
+
+                  </div>
+
+                </div>
+
+                <p className="mt-6 text-center text-xs font-black uppercase tracking-[0.22em] text-[#941f25]">
+                  Identity Verified
+                </p>
+
+                <h2 className="mt-3 text-center text-3xl font-black uppercase">
+                  Create New Password
+                </h2>
+
+                <div className="mx-auto mt-4 h-1 w-16 bg-[#c6a24a]" />
+
+                <p className="mx-auto mt-5 max-w-md text-center leading-7 text-[#625d56]">
+                  Your verification code was accepted. Choose a new password for your HBE administrator account.
+                </p>
+
+                <form
+                  onSubmit={
+                    updatePassword
+                  }
+                  className="mt-8"
+                >
+
+                  <label
+                    htmlFor="new_password"
+                    className="block text-xs font-black uppercase tracking-[0.12em] text-[#625d56]"
+                  >
+                    New Password
+                  </label>
+
+                  <input
+                    id="new_password"
+                    type="password"
+                    autoComplete="new-password"
+                    required
+                    minLength={8}
+                    value={
+                      newPassword
+                    }
+                    onChange={(
+                      event
+                    ) =>
+                      setNewPassword(
+                        event.target.value
+                      )
+                    }
+                    placeholder="Enter your new password"
+                    className="mt-2 w-full border border-[#d8d2ca] bg-white px-4 py-4 text-lg outline-none transition focus:border-[#941f25] focus:ring-2 focus:ring-[#941f25]/10"
+                  />
+
+                  <p className="mt-2 text-xs leading-5 text-[#817a73]">
+                    Use at least 8 characters.
+                  </p>
+
+                  <label
+                    htmlFor="confirm_password"
+                    className="mt-6 block text-xs font-black uppercase tracking-[0.12em] text-[#625d56]"
+                  >
+                    Confirm New Password
+                  </label>
+
+                  <input
+                    id="confirm_password"
+                    type="password"
+                    autoComplete="new-password"
+                    required
+                    minLength={8}
+                    value={
+                      confirmPassword
+                    }
+                    onChange={(
+                      event
+                    ) =>
+                      setConfirmPassword(
+                        event.target.value
+                      )
+                    }
+                    placeholder="Confirm your new password"
+                    className="mt-2 w-full border border-[#d8d2ca] bg-white px-4 py-4 text-lg outline-none transition focus:border-[#941f25] focus:ring-2 focus:ring-[#941f25]/10"
+                  />
+
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="mt-8 flex min-h-[58px] w-full items-center justify-center bg-[#941f25] px-6 py-4 text-sm font-black uppercase tracking-[0.12em] text-white transition hover:bg-[#74181d] disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+
+                    {saving ? (
+                      <span className="flex items-center gap-3">
+
+                        <span className="h-5 w-5 animate-spin rounded-full border-2 border-white/30 border-t-white" />
+
+                        Saving Password...
+
+                      </span>
+                    ) : (
+                      "Save New Password"
+                    )}
+
+                  </button>
+
+                </form>
+
+              </>
+            )}
+
+          {/* INVALID / EXPIRED SESSION */}
+          {!checkingSession &&
+            !authorized && (
+              <>
+
+                <p className="text-xs font-black uppercase tracking-[0.22em] text-[#941f25]">
+                  Recovery Required
+                </p>
+
+                <h2 className="mt-3 text-3xl font-black uppercase">
+                  Request A New Code
+                </h2>
+
+                <div className="mt-4 h-1 w-16 bg-[#c6a24a]" />
+
+                <p className="mt-5 leading-7 text-[#625d56]">
+                  Your secure password recovery session could not be verified. Return to the Forgot Password page and request a new 6-digit verification code.
+                </p>
+
+                <Link
+                  href="/admin/forgot-password"
+                  className="mt-8 flex min-h-[58px] w-full items-center justify-center bg-[#941f25] px-6 py-4 text-center text-sm font-black uppercase tracking-[0.12em] text-white transition hover:bg-[#74181d]"
+                >
+                  Request New Reset Code
+                </Link>
+
+              </>
+            )}
+
+          {/* SUCCESS MESSAGE */}
           {message && (
 
             <div className="mt-6 border border-green-200 bg-green-50 p-5 text-sm font-semibold leading-6 text-green-800">
@@ -737,6 +561,7 @@ export default function ResetPasswordPage() {
 
           )}
 
+          {/* ERROR MESSAGE */}
           {errorMessage && (
 
             <div className="mt-6 border border-red-200 bg-red-50 p-5 text-sm font-semibold leading-6 text-red-800">
@@ -745,31 +570,98 @@ export default function ResetPasswordPage() {
 
           )}
 
-          {!verified && (
+          <div className="mt-8 flex flex-wrap items-center justify-between gap-4 border-t border-[#e5e0d8] pt-6">
 
-            <div className="mt-8 flex flex-wrap items-center justify-between gap-4 border-t border-[#e5e0d8] pt-6">
+            <Link
+              href="/admin/forgot-password"
+              className="text-sm font-black uppercase tracking-wide text-[#941f25] hover:text-[#74181d]"
+            >
+              Forgot Password
+            </Link>
 
-              <Link
-                href="/admin/forgot-password"
-                className="text-sm font-black uppercase tracking-wide text-[#941f25] hover:text-[#74181d]"
-              >
-                Send New Code
-              </Link>
+            <Link
+              href="/admin/login"
+              className="text-sm font-black uppercase tracking-wide text-[#625d56] hover:text-[#171717]"
+            >
+              Back To Login
+            </Link>
 
-              <Link
-                href="/admin/login"
-                className="text-sm font-black uppercase tracking-wide text-[#625d56] hover:text-[#171717]"
-              >
-                Back To Login
-              </Link>
-
-            </div>
-
-          )}
+          </div>
 
         </div>
 
       </section>
+
+      {/* HBE ANIMATIONS */}
+      <style jsx>
+        {`
+
+          .hbe-glove {
+            animation:
+              hbePunch
+              0.55s
+              ease-in-out
+              infinite
+              alternate;
+          }
+
+          @keyframes hbePunch {
+
+            0% {
+              transform:
+                translateX(-6px)
+                rotate(-14deg)
+                scale(0.9);
+            }
+
+            100% {
+              transform:
+                translateX(8px)
+                rotate(8deg)
+                scale(1.12);
+            }
+
+          }
+
+          .hbe-dot {
+            animation:
+              hbeBounce
+              0.9s
+              ease-in-out
+              infinite;
+          }
+
+          .hbe-dot:nth-child(2) {
+            animation-delay:
+              0.15s;
+          }
+
+          .hbe-dot:nth-child(3) {
+            animation-delay:
+              0.3s;
+          }
+
+          @keyframes hbeBounce {
+
+            0%,
+            100% {
+              transform:
+                translateY(0);
+              opacity:
+                0.45;
+            }
+
+            50% {
+              transform:
+                translateY(-7px);
+              opacity:
+                1;
+            }
+
+          }
+
+        `}
+      </style>
 
     </main>
   );
