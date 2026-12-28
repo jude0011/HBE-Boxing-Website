@@ -71,7 +71,7 @@ const HBE_WHATSAPP_LINK =
   "2348064488619";
 
 const HBE_EMAIL =
-  "hbeboxing@gmail.com";
+  "info@hbeboxing.com";
 
 export default function ContactPage() {
   /*
